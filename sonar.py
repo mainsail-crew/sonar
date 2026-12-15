@@ -52,6 +52,10 @@ class SonarDaemon:
         # consecutive checks have found no default route at all.
         self.last_wifi_interface = None
         self.no_route_checks = 0
+        # Set by get_default_gateway(): True only when `ip route` succeeded and
+        # returned no default route at all, as opposed to a failed lookup or a
+        # default route Sonar cannot parse (for example `default dev ppp0`).
+        self.default_route_missing = False
         # Set up logging
         self.logger = logging.getLogger("sonar")
         self.logger.setLevel(logging.INFO)
@@ -143,6 +147,7 @@ class SonarDaemon:
     def get_default_gateway(self):
         # Regex pattern to extract gateway, device name, source IP, and metric
         pattern = r'default via (\S+)\s+dev (\S+)(?:.*?\bsrc (\S+))?(?:.*?\bmetric (\d+))?'
+        self.default_route_missing = False
 
         try:
             route_output = subprocess.run(["ip", "route", "show", "default"],
@@ -154,6 +159,7 @@ class SonarDaemon:
 
             if route_output.stdout == "":
                 self.logger.warning("No default route found.")
+                self.default_route_missing = True
                 return None
 
             matches = re.findall(pattern, route_output.stdout)
@@ -202,7 +208,10 @@ class SonarDaemon:
         if self.no_route_checks < NO_ROUTE_RESTART_CHECKS:
             return
 
-        interface = self.last_wifi_interface or wifi_interfaces[0]
+        if self.last_wifi_interface in wifi_interfaces:
+            interface = self.last_wifi_interface
+        else:
+            interface = wifi_interfaces[0]
         self.logger.info(f"No default route for {self.no_route_checks} checks"
                          f" in a row – treating WiFi on {interface} as lost.")
         self.restart_wifi(interface)
@@ -263,7 +272,8 @@ class SonarDaemon:
 
             if not gateway:
                 self.logger.warning("No default gateway found. Retrying...")
-                self.handle_missing_route()
+                if self.default_route_missing:
+                    self.handle_missing_route()
                 time.sleep(self.config['interval'])
                 continue
 
