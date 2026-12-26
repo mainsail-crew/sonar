@@ -36,8 +36,8 @@ import shutil
 import logging
 
 
-# Consecutive checks without a default route, while a WiFi interface exists,
-# before Sonar treats the WiFi link as lost and restarts it. With the default
+# Consecutive checks without a default route before Sonar looks for a lost WiFi
+# link and restarts it. With the default
 # interval of 60 seconds this is about three minutes, which leaves enough room
 # for a normal boot (see #12) before Sonar steps in.
 NO_ROUTE_RESTART_CHECKS = 3
@@ -166,6 +166,8 @@ class SonarDaemon:
 
             if not matches:
                 self.logger.warning("No matching routes found.")
+                # A default route exists, so the series of misses is over
+                self.no_route_checks = 0
                 return None
 
             # Sort matches by metric (ascending; missing metric -> 0)
@@ -189,6 +191,82 @@ class SonarDaemon:
         except OSError:
             return []
 
+    def _get_command_output(self, command):
+        """Return the output of a command, or None if it failed."""
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=10, env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.SubprocessError) as e:
+            self.logger.debug(f"Error executing {command[0]}: {e}")
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    def _has_ipv4_address(self, interface):
+        """Check for a usable IPv4 address. Returns None if the lookup failed."""
+        output = self._get_command_output(["ip", "-4", "-o", "addr", "show",
+                                           "dev", interface])
+        if output is None:
+            return None
+        # dhcpcd assigns 169.254.x.x when it gets no answer from a DHCP server
+        return any(not address.startswith("169.254.")
+                   for address in re.findall(r'\binet (\S+)', output))
+
+    def _has_wifi_client_config(self, interface):
+        """Check if a restart could connect this interface to a WiFi network.
+
+        Returns None if this cannot be determined.
+        """
+        if shutil.which("wpa_cli") and self._is_service_active("dhcpcd"):
+            output = self._get_command_output(["wpa_cli", "-i", interface,
+                                               "list_networks"])
+            if output is None:
+                return None
+            # The first line is the table header
+            return len(output.splitlines()) > 1
+
+        if not self._is_service_active("NetworkManager"):
+            return None
+
+        output = self._get_command_output(["nmcli", "-t", "-f",
+                                           "UUID,TYPE,AUTOCONNECT",
+                                           "connection", "show"])
+        if output is None:
+            return None
+
+        for line in output.splitlines():
+            uuid, _, settings = line.partition(":")
+            # Without autoconnect, a restart does not bring the profile back
+            if settings != "802-11-wireless:yes":
+                continue
+            details = self._get_command_output(
+                ["nmcli", "-t", "-f",
+                 "connection.interface-name,802-11-wireless.mode",
+                 "connection", "show", uuid])
+            if details is None:
+                return None
+            values = dict(detail.split(":", 1)
+                          for detail in details.splitlines() if ":" in detail)
+            bound_to = values.get("connection.interface-name", "")
+            mode = values.get("802-11-wireless.mode", "")
+            if bound_to in ("", interface) and mode in ("", "infrastructure"):
+                return True
+        return False
+
+    def _is_wifi_lost(self, interface):
+        """Check if this interface should be connected to a WiFi, but is not.
+
+        A missing default route alone does not prove this: hotspots and
+        networks without a gateway have none either, and WiFi may be unused.
+        """
+        if self._has_ipv4_address(interface) is not False:
+            return False
+
+        is_configured = self._has_wifi_client_config(interface)
+        if is_configured is None:
+            # Unknown, so rely on whether this interface worked before
+            return interface == self.last_wifi_interface
+        return is_configured
+
     def handle_missing_route(self):
         """Restart WiFi when the default route stays gone.
 
@@ -196,26 +274,28 @@ class SonarDaemon:
         up with reason 'no-secrets', or after the interface was deactivated),
         the default route disappears. Without a route there is nothing to
         ping, so the regular ping check never runs and never restarts WiFi.
-        Count those checks instead, and restart once the route has been
-        missing for NO_ROUTE_RESTART_CHECKS checks in a row.
+        Count those checks instead. Once the route has been missing for
+        NO_ROUTE_RESTART_CHECKS checks in a row, restart WiFi if an interface
+        has lost its connection.
         """
-        wifi_interfaces = self.get_wifi_interfaces()
-        if not wifi_interfaces:
-            self.no_route_checks = 0
-            return
-
         self.no_route_checks += 1
         if self.no_route_checks < NO_ROUTE_RESTART_CHECKS:
             return
+        self.no_route_checks = 0
 
-        if self.last_wifi_interface in wifi_interfaces:
+        lost_interfaces = [interface for interface in self.get_wifi_interfaces()
+                           if self._is_wifi_lost(interface)]
+        if not lost_interfaces:
+            self.logger.debug("No lost WiFi connection found. Not restarting.")
+            return
+
+        if self.last_wifi_interface in lost_interfaces:
             interface = self.last_wifi_interface
         else:
-            interface = wifi_interfaces[0]
-        self.logger.info(f"No default route for {self.no_route_checks} checks"
+            interface = lost_interfaces[0]
+        self.logger.info(f"No default route for {NO_ROUTE_RESTART_CHECKS} checks"
                          f" in a row – treating WiFi on {interface} as lost.")
         self.restart_wifi(interface)
-        self.no_route_checks = 0
 
     def restart_wifi(self, interface="wlan0"):
         exists_wpa_cli = shutil.which("wpa_cli")
