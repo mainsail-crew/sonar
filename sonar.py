@@ -209,6 +209,16 @@ class SonarDaemon:
         return any(not address.startswith("169.254.")
                    for address in re.findall(r'\binet (\S+)', output))
 
+    def _get_permanent_mac(self, interface):
+        """Return the permanent MAC address, or None if the lookup failed."""
+        output = self._get_command_output(["ip", "-o", "link", "show",
+                                           "dev", interface])
+        # "permaddr" is only shown if the current address differs from it, for
+        # example because NetworkManager randomizes it while scanning
+        match = (re.search(r'\bpermaddr (\S+)', output or "")
+                 or re.search(r'\blink/ether (\S+)', output or ""))
+        return match.group(1).lower() if match else None
+
     def _has_wifi_client_config(self, interface):
         """Check if a restart could connect this interface to a WiFi network.
 
@@ -249,7 +259,8 @@ class SonarDaemon:
                 continue
             details = self._get_command_output(
                 ["nmcli", "-t", "-f",
-                 "connection.interface-name,802-11-wireless.mode",
+                 "connection.interface-name,802-11-wireless.mode,"
+                 "802-11-wireless.mac-address",
                  "connection", "show", uuid])
             if details is None:
                 return None
@@ -257,7 +268,19 @@ class SonarDaemon:
                           for detail in details.splitlines() if ":" in detail)
             bound_to = values.get("connection.interface-name", "")
             mode = values.get("802-11-wireless.mode", "")
-            if bound_to in ("", interface) and mode in ("", "infrastructure"):
+            if (bound_to not in ("", interface)
+                    or mode not in ("", "infrastructure")):
+                continue
+
+            # The profile can be restricted to one adapter. nmcli may escape ":"
+            bound_mac = values.get("802-11-wireless.mac-address", "")
+            bound_mac = bound_mac.replace("\\", "").lower()
+            if not bound_mac:
+                return True
+            device_mac = self._get_permanent_mac(interface)
+            if device_mac is None:
+                return None
+            if bound_mac == device_mac:
                 return True
         return False
 
