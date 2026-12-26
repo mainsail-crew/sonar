@@ -36,10 +36,8 @@ import shutil
 import logging
 
 
-# Consecutive checks without a default route before Sonar looks for a lost WiFi
-# link and restarts it. With the default
-# interval of 60 seconds this is about three minutes, which leaves enough room
-# for a normal boot (see #12) before Sonar steps in.
+# Checks in a row without a default route before Sonar restarts a lost WiFi link.
+# Leaves enough time for a normal boot (see #12).
 NO_ROUTE_RESTART_CHECKS = 3
 
 
@@ -268,15 +266,9 @@ class SonarDaemon:
         return is_configured
 
     def handle_missing_route(self):
-        """Restart WiFi when the default route stays gone.
+        """Restart a lost WiFi link when the default route stays missing.
 
-        When the WiFi link drops hard (for example after NetworkManager gives
-        up with reason 'no-secrets', or after the interface was deactivated),
-        the default route disappears. Without a route there is nothing to
-        ping, so the regular ping check never runs and never restarts WiFi.
-        Count those checks instead. Once the route has been missing for
-        NO_ROUTE_RESTART_CHECKS checks in a row, restart WiFi if an interface
-        has lost its connection.
+        The regular ping check never runs without a default route.
         """
         self.no_route_checks += 1
         if self.no_route_checks < NO_ROUTE_RESTART_CHECKS:
