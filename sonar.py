@@ -220,7 +220,18 @@ class SonarDaemon:
             if output is None:
                 return None
             # The first line is the table header
-            return len(output.splitlines()) > 1
+            for line in output.splitlines()[1:]:
+                network_id = line.split("\t")[0]
+                mode = self._get_command_output(["wpa_cli", "-i", interface,
+                                                 "get_network", network_id,
+                                                 "mode"])
+                # wpa_cli prints "FAIL" if it cannot read the value
+                if mode is None or not mode.strip().isdigit():
+                    return None
+                # 0 = client, other modes are for example access points (2)
+                if mode.strip() == "0":
+                    return True
+            return False
 
         if not self._is_service_active("NetworkManager"):
             return None
